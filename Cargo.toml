@@ -1,0 +1,29 @@
+[package]
+name = "my-web-socket-client"
+version = "0.2.1"
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+rust-extensions = { tag = "0.1.5", git = "https://github.com/MyJetTools/rust-extensions.git", features = [
+    "base64",
+] }
+my-tls = { tag = "0.1.5", git = "https://github.com/MyJetTools/my-tls.git" }
+
+url-utils = { tag = "0.1.4", git = "https://github.com/MyJetTools/url-utils.git" }
+my-http-client = { tag = "0.1.0", git = "https://github.com/my-jet-tools/my-http-client.git", features = [
+    "with-websocket",
+] }
+
+tokio = { version = "*", features = ["full"] }
+hyper-tungstenite = { version = "*" }
+
+futures = "*"
+async-trait = "*"
+http-body-util = { version = "*" }
+
+bytes = "*"
+rand = "*"
+
+http = "*"
