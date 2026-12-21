@@ -66,7 +66,8 @@ pub struct SshTunnel {
 
 impl SshTunnel {
     /// The tunnel of `url`: `None` for an url with no `->`, an error for one whose parts don't
-    /// read. `credentials` replace the ssh agent's, when given.
+    /// read. `credentials` replace the ssh agent's, when given: how to sign in, to the server and
+    /// as the user the url names, whichever theirs are.
     pub fn try_parse(
         url: &str,
         credentials: Option<&Arc<SshCredentials>>,
@@ -115,17 +116,36 @@ impl SshTunnel {
                 }
             }
         }
-        let credentials = match credentials {
-            Some(credentials) => credentials.clone(),
-            None => {
-                let (host, port) = ssh.get_host_port();
-                Arc::new(SshCredentials::SshAgent {
-                    ssh_remote_host: host.to_string(),
-                    ssh_remote_port: port,
-                    ssh_user_name: ssh.get_user().to_string(),
-                })
+        // The url names the server and the user; credentials given say only how to sign in.
+        let (host, port) = ssh.get_host_port();
+        let (ssh_remote_host, ssh_remote_port, ssh_user_name) =
+            (host.to_string(), port, ssh.get_user().to_string());
+        let credentials = Arc::new(match credentials.map(AsRef::as_ref) {
+            None | Some(SshCredentials::SshAgent { .. }) => SshCredentials::SshAgent {
+                ssh_remote_host,
+                ssh_remote_port,
+                ssh_user_name,
+            },
+            Some(SshCredentials::UserNameAndPassword { password, .. }) => {
+                SshCredentials::UserNameAndPassword {
+                    ssh_remote_host,
+                    ssh_remote_port,
+                    ssh_user_name,
+                    password: password.clone(),
+                }
             }
-        };
+            Some(SshCredentials::PrivateKey {
+                private_key,
+                passphrase,
+                ..
+            }) => SshCredentials::PrivateKey {
+                ssh_remote_host,
+                ssh_remote_port,
+                ssh_user_name,
+                private_key: private_key.clone(),
+                passphrase: passphrase.clone(),
+            },
+        });
         Ok(Self {
             credentials,
             target: target.to_owned(),
@@ -304,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn credentials_given_replace_the_agents() {
+    fn credentials_given_replace_the_agents_for_the_server_the_url_names() {
         let given = Arc::new(SshCredentials::UserNameAndPassword {
             ssh_remote_host: "server".into(),
             ssh_remote_port: 22,
@@ -314,7 +334,28 @@ mod tests {
         let t = SshTunnel::try_parse("ssh://me@server->/run/app.sock", Some(&given))
             .unwrap()
             .unwrap();
-        assert!(Arc::ptr_eq(&t.credentials, &given));
+        assert!(matches!(
+            t.credentials.as_ref(),
+            SshCredentials::UserNameAndPassword { password, .. } if password == "secret"
+        ));
+        // One set of credentials for every server an url names: a client whose urls take turns.
+        let key = Arc::new(SshCredentials::PrivateKey {
+            ssh_remote_host: "server".into(),
+            ssh_remote_port: 22,
+            ssh_user_name: "me".into(),
+            private_key: "KEY".into(),
+            passphrase: Some("words".into()),
+        });
+        let t = SshTunnel::try_parse("ssh://you@home.example:2222->/run/app.sock", Some(&key))
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.credentials.get_host_port(), ("home.example", 2222));
+        assert_eq!(t.credentials.get_user_name(), "you");
+        assert!(matches!(
+            t.credentials.as_ref(),
+            SshCredentials::PrivateKey { private_key, passphrase: Some(p), .. }
+                if private_key == "KEY" && p == "words"
+        ));
     }
 
     #[test]

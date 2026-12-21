@@ -135,7 +135,8 @@ impl WebSocketClient {
     }
 
     /// The credentials an ssh tunnel (`ssh://user@host->...`) is opened with, in place of the
-    /// keys of the running ssh agent. Must be called before `start()`.
+    /// keys of the running ssh agent: how to sign in, to the server and as the user each url
+    /// names. Must be called before `start()`.
     #[cfg(feature = "with-ssh")]
     pub fn with_ssh_credentials(mut self, credentials: Arc<my_ssh::SshCredentials>) -> Self {
         self.inner_mut().ssh.credentials = Some(credentials);
