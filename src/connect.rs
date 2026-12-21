@@ -11,6 +11,8 @@ use crate::{MaybeTlsWebSocketStream, WebSocketInner, WsConnection};
 pub enum MaybeTlsReadStream {
     NoTls(SplitStream<WebSocketStream<tokio::net::TcpStream>>),
     Tls(SplitStream<WebSocketStream<TlsStream<tokio::net::TcpStream>>>),
+    #[cfg(feature = "with-ssh")]
+    Ssh(SplitStream<WebSocketStream<my_ssh::SshAsyncChannel>>),
 }
 
 pub async fn connect_to_remote_endpoint<

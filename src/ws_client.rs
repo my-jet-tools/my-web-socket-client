@@ -2,7 +2,7 @@ use futures::stream::SplitStream;
 use http::Method;
 use hyper_tungstenite::{tungstenite::Message, WebSocketStream};
 
-use my_http_client::MyHttpClientDisconnect;
+use my_http_client::{http1::MyHttpRequest, MyHttpClientDisconnect};
 use rust_extensions::{
     date_time::DateTimeAsMicroseconds,
     remote_endpoint::{self, RemoteEndpointOwned},
@@ -36,6 +36,9 @@ pub struct WebSocketInner {
     pub working: AtomicBool,
     pub debug_model: AtomicBool,
     pub logger: Arc<dyn Logger + Send + Sync + 'static>,
+    /// How an url's ssh tunnel is opened (`with-ssh`).
+    #[cfg(feature = "with-ssh")]
+    pub ssh: crate::ssh::SshTunnelSettings,
 }
 
 impl WebSocketInner {
@@ -74,6 +77,8 @@ impl WebSocketClient {
                 reconnect_delay_skip_threshold: Duration::from_secs(10),
                 working: AtomicBool::new(true),
                 debug_model: AtomicBool::new(false),
+                #[cfg(feature = "with-ssh")]
+                ssh: Default::default(),
             }
             .into(),
         }
@@ -126,6 +131,22 @@ impl WebSocketClient {
     /// Must be called before `start()`.
     pub fn with_reconnect_delay_skip_threshold(mut self, threshold: Duration) -> Self {
         self.inner_mut().reconnect_delay_skip_threshold = threshold;
+        self
+    }
+
+    /// The credentials an ssh tunnel (`ssh://user@host->...`) is opened with, in place of the
+    /// keys of the running ssh agent. Must be called before `start()`.
+    #[cfg(feature = "with-ssh")]
+    pub fn with_ssh_credentials(mut self, credentials: Arc<my_ssh::SshCredentials>) -> Self {
+        self.inner_mut().ssh.credentials = Some(credentials);
+        self
+    }
+
+    /// How the key the ssh server shows is checked (default: it has to be the one
+    /// `~/.ssh/known_hosts` has for it). Must be called before `start()`.
+    #[cfg(feature = "with-ssh")]
+    pub fn with_ssh_host_key_check(mut self, check: my_ssh::SshHostKeyCheck) -> Self {
+        self.inner_mut().ssh.host_key_check = check;
         self
     }
 
@@ -224,54 +245,18 @@ async fn connection_loop<TWsCallback: WsCallback + Send + Sync + 'static>(
         log_ctx.insert("url".to_string(), url.clone());
         log_ctx.insert("name".to_string(), name.as_str().to_string());
 
-        let remote_endpoint = RemoteEndpointOwned::try_parse(url.clone());
-
-        if let Err(err) = &remote_endpoint {
-            inner.logger.write_fatal_error(
-                PROCESS_NAME.to_string(),
-                format!(
-                    "Invalid url to establish websocket connection. Err: {:?}",
-                    err
-                ),
-                Some(log_ctx),
-            );
-            tokio::time::sleep(inner.reconnect_timeout).await;
-            continue;
-        }
-
-        let remote_endpoint = remote_endpoint.unwrap();
-
-        println!("Ws remote endpoint is: {}", remote_endpoint.as_str());
-
-        let scheme = match remote_endpoint.get_scheme() {
-            Some(scheme) => scheme,
-            None => {
-                inner.logger.write_fatal_error(
-                    PROCESS_NAME.to_string(),
-                    format!("Invalid url to establish websocket connection. Scheme is missing"),
-                    Some(log_ctx),
-                );
+        let route = match route_of(&url, &inner) {
+            Ok(route) => route,
+            Err(err) => {
+                inner
+                    .logger
+                    .write_fatal_error(PROCESS_NAME.to_string(), err, Some(log_ctx));
                 tokio::time::sleep(inner.reconnect_timeout).await;
                 continue;
             }
         };
 
-        let is_https = match scheme {
-            remote_endpoint::Scheme::Http => false,
-            remote_endpoint::Scheme::Https => true,
-
-            remote_endpoint::Scheme::Ws => false,
-            remote_endpoint::Scheme::Wss => true,
-            remote_endpoint::Scheme::UnixSocket => {
-                inner.logger.write_fatal_error(
-                    PROCESS_NAME.to_string(),
-                    format!("Invalid url to establish websocket connection. Unix socket is not supported"),
-                    Some(log_ctx),
-                );
-                tokio::time::sleep(inner.reconnect_timeout).await;
-                continue;
-            }
-        };
+        println!("Ws remote endpoint is: {}", route.describe());
 
         let web_socket_key = generate_websocket_key();
 
@@ -284,7 +269,7 @@ async fn connection_loop<TWsCallback: WsCallback + Send + Sync + 'static>(
         } else {
             my_http_client::http1::MyHttpRequestBuilder::new(
                 Method::GET,
-                remote_endpoint.get_http_path_and_query().unwrap_or("/"),
+                route.http_path_and_query(),
             )
         };
 
@@ -301,7 +286,7 @@ async fn connection_loop<TWsCallback: WsCallback + Send + Sync + 'static>(
             }
         }
 
-        request_builder.append_header("host", remote_endpoint.get_host());
+        request_builder.append_header("host", route.host());
 
         request_builder.append_header("upgrade", "websocket");
         request_builder.append_header("connection", "Upgrade");
@@ -322,48 +307,17 @@ async fn connection_loop<TWsCallback: WsCallback + Send + Sync + 'static>(
 
         connection_id += 1;
 
-        let result = if is_https {
-            let result = connect_to_remote_endpoint(
-                &inner,
-                http_request,
-                HttpsClientConnector {
-                    remote_endpoint,
-                    debug,
-                    domain_name: None,
-                },
-                |stream| {
-                    MaybeTlsWebSocketStream::new_tls(connection_id, stream, inner.send_timeout)
-                },
-            )
-            .await;
-
-            result.map(|itm| (itm.0, MaybeTlsReadStream::Tls(itm.1), itm.2))
-        } else {
-            let result = connect_to_remote_endpoint(
-                &inner,
-                http_request,
-                HttpClientConnector {
-                    remote_endpoint,
-                    debug,
-                },
-                |stream| {
-                    MaybeTlsWebSocketStream::new_no_tls(connection_id, stream, inner.send_timeout)
-                },
-            )
-            .await;
-            result.map(|itm| (itm.0, MaybeTlsReadStream::NoTls(itm.1), itm.2))
-        };
-
-        let (ws_connection, read, disconnection) = match result {
-            Ok(result) => result,
-            Err(err) => {
-                inner
-                    .logger
-                    .write_fatal_error(PROCESS_NAME.to_string(), err, Some(log_ctx));
-                tokio::time::sleep(inner.reconnect_timeout).await;
-                continue;
-            }
-        };
+        let (ws_connection, read, disconnection, tunnel) =
+            match connect(&inner, route, http_request, connection_id, debug).await {
+                Ok(result) => result,
+                Err(err) => {
+                    inner
+                        .logger
+                        .write_fatal_error(PROCESS_NAME.to_string(), err, Some(log_ctx));
+                    tokio::time::sleep(inner.reconnect_timeout).await;
+                    continue;
+                }
+            };
 
         let connected_at = DateTimeAsMicroseconds::now();
 
@@ -415,7 +369,21 @@ async fn connection_loop<TWsCallback: WsCallback + Send + Sync + 'static>(
                 ))
                 .await;
             }
+            #[cfg(feature = "with-ssh")]
+            MaybeTlsReadStream::Ssh(read) => {
+                let _ = tokio::spawn(read_loop(
+                    read,
+                    ws_callback.clone(),
+                    inner.clone(),
+                    ws_connection.clone(),
+                    log_ctx.clone(),
+                ))
+                .await;
+            }
         }
+
+        // The connection is over: so is its tunnel's ssh session.
+        drop(tunnel);
 
         let lived = DateTimeAsMicroseconds::now()
             .duration_since(connected_at)
@@ -432,6 +400,200 @@ async fn connection_loop<TWsCallback: WsCallback + Send + Sync + 'static>(
         // means something went wrong, so back off before the next attempt.
         if lived < inner.reconnect_delay_skip_threshold {
             tokio::time::sleep(inner.reconnect_timeout).await;
+        }
+    }
+}
+
+/// Where a connection goes: straight to the url's host, or through an ssh tunnel.
+enum Route {
+    Direct {
+        remote_endpoint: RemoteEndpointOwned,
+        is_https: bool,
+    },
+    #[cfg(feature = "with-ssh")]
+    Ssh(crate::ssh::SshTunnel),
+}
+
+impl Route {
+    fn describe(&self) -> String {
+        match self {
+            Self::Direct {
+                remote_endpoint, ..
+            } => remote_endpoint.as_str().to_string(),
+            #[cfg(feature = "with-ssh")]
+            Self::Ssh(tunnel) => tunnel.describe(),
+        }
+    }
+
+    /// The path of the websocket's request, when the callback gives no url of its own.
+    fn http_path_and_query(&self) -> &str {
+        match self {
+            Self::Direct {
+                remote_endpoint, ..
+            } => remote_endpoint.get_http_path_and_query().unwrap_or("/"),
+            #[cfg(feature = "with-ssh")]
+            Self::Ssh(tunnel) => tunnel.http_path_and_query(),
+        }
+    }
+
+    /// The `host` header of the websocket's request.
+    fn host(&self) -> &str {
+        match self {
+            Self::Direct {
+                remote_endpoint, ..
+            } => remote_endpoint.get_host(),
+            #[cfg(feature = "with-ssh")]
+            Self::Ssh(tunnel) => tunnel.host_header(),
+        }
+    }
+}
+
+/// The route of `url`, or why it has none.
+#[cfg_attr(not(feature = "with-ssh"), allow(unused_variables))]
+fn route_of(url: &str, inner: &WebSocketInner) -> Result<Route, String> {
+    if url.contains("->") {
+        #[cfg(feature = "with-ssh")]
+        return match crate::ssh::SshTunnel::try_parse(url, inner.ssh.credentials.as_ref()) {
+            Some(result) => result.map(Route::Ssh),
+            None => Err(format!(
+                "Invalid url to establish websocket connection through an ssh tunnel: {}",
+                url
+            )),
+        };
+
+        #[cfg(not(feature = "with-ssh"))]
+        return Err(format!(
+            "Url {} goes through an ssh tunnel: that needs the `with-ssh` feature of my-web-socket-client",
+            url
+        ));
+    }
+
+    let remote_endpoint = RemoteEndpointOwned::try_parse(url.to_string()).map_err(|err| {
+        format!(
+            "Invalid url to establish websocket connection. Err: {:?}",
+            err
+        )
+    })?;
+
+    let Some(scheme) = remote_endpoint.get_scheme() else {
+        return Err(
+            "Invalid url to establish websocket connection. Scheme is missing".to_string(),
+        );
+    };
+
+    let is_https = match scheme {
+        remote_endpoint::Scheme::Http => false,
+        remote_endpoint::Scheme::Https => true,
+
+        remote_endpoint::Scheme::Ws => false,
+        remote_endpoint::Scheme::Wss => true,
+        remote_endpoint::Scheme::UnixSocket => {
+            return Err(
+                "Invalid url to establish websocket connection. Unix socket is not supported"
+                    .to_string(),
+            );
+        }
+    };
+
+    Ok(Route::Direct {
+        remote_endpoint,
+        is_https,
+    })
+}
+
+/// What has to live while a connection does: the ssh session of its tunnel, when it has one.
+#[derive(Default)]
+struct Tunnel {
+    #[cfg(feature = "with-ssh")]
+    _session: Option<crate::ssh::TunnelSession>,
+}
+
+/// The websocket connection along `route`: its sending side, its reading side, what drops it,
+/// and its tunnel.
+async fn connect(
+    inner: &Arc<WebSocketInner>,
+    route: Route,
+    http_request: MyHttpRequest,
+    connection_id: i64,
+    debug: bool,
+) -> Result<
+    (
+        Arc<WsConnection>,
+        MaybeTlsReadStream,
+        Arc<dyn MyHttpClientDisconnect + Send + Sync + 'static>,
+        Tunnel,
+    ),
+    String,
+> {
+    match route {
+        Route::Direct {
+            remote_endpoint,
+            is_https: true,
+        } => {
+            let (ws_connection, read, disconnection) = connect_to_remote_endpoint(
+                inner,
+                http_request,
+                HttpsClientConnector {
+                    remote_endpoint,
+                    debug,
+                    domain_name: None,
+                },
+                |stream| {
+                    MaybeTlsWebSocketStream::new_tls(connection_id, stream, inner.send_timeout)
+                },
+            )
+            .await?;
+            Ok((
+                ws_connection,
+                MaybeTlsReadStream::Tls(read),
+                disconnection,
+                Tunnel::default(),
+            ))
+        }
+        Route::Direct {
+            remote_endpoint,
+            is_https: false,
+        } => {
+            let (ws_connection, read, disconnection) = connect_to_remote_endpoint(
+                inner,
+                http_request,
+                HttpClientConnector {
+                    remote_endpoint,
+                    debug,
+                },
+                |stream| {
+                    MaybeTlsWebSocketStream::new_no_tls(connection_id, stream, inner.send_timeout)
+                },
+            )
+            .await?;
+            Ok((
+                ws_connection,
+                MaybeTlsReadStream::NoTls(read),
+                disconnection,
+                Tunnel::default(),
+            ))
+        }
+        #[cfg(feature = "with-ssh")]
+        Route::Ssh(tunnel) => {
+            // Closed as it is dropped: when connecting fails, or once the connection is over.
+            let session = tunnel.session(&inner.ssh.host_key_check);
+            let (ws_connection, read, disconnection) = connect_to_remote_endpoint(
+                inner,
+                http_request,
+                tunnel.connector(&session, debug),
+                |stream| {
+                    MaybeTlsWebSocketStream::new_ssh(connection_id, stream, inner.send_timeout)
+                },
+            )
+            .await?;
+            Ok((
+                ws_connection,
+                MaybeTlsReadStream::Ssh(read),
+                disconnection,
+                Tunnel {
+                    _session: Some(session),
+                },
+            ))
         }
     }
 }

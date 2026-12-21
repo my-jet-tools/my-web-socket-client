@@ -1,0 +1,330 @@
+//! Connecting through an ssh tunnel (`with-ssh`): the websocket runs inside a channel of an
+//! ssh session, as FlUrl's requests do with its `with-ssh`.
+//!
+//! The url names the ssh server, then `->`, then what to connect to from there:
+//!
+//! - `ssh://user@host:22->ws://127.0.0.1:8080/ws` — a host and port the ssh server connects
+//!   to (a `direct-tcpip` channel);
+//! - `ssh://user@host:22->/var/run/app.sock`, `->~/app.sock` or `->unix:/var/run/app.sock` — a
+//!   unix socket on the ssh server (a `direct-streamlocal` channel, which sshd allows unless
+//!   `AllowStreamLocalForwarding` says no). `~` is the home of the ssh user there.
+//!
+//! No local port is opened: the channel is the connection. With no credentials given, the
+//! session is opened with the keys of the running ssh agent (`$SSH_AUTH_SOCK`);
+//! [`crate::WebSocketClient::with_ssh_credentials`] gives it others.
+//!
+//! The key the ssh server shows has to be the one `~/.ssh/known_hosts` has for it, as with
+//! OpenSSH's `StrictHostKeyChecking yes`: whoever could stand between the client and the server
+//! would otherwise get all that is sent. [`crate::WebSocketClient::with_ssh_host_key_check`]
+//! says otherwise. `wss://` behind a tunnel is not supported: the ssh session encrypts the
+//! channel already.
+
+use std::{sync::Arc, time::Duration};
+
+use my_http_client::{MyHttpClientConnector, MyHttpClientError};
+use my_ssh::{SshAsyncChannel, SshCredentials, SshHostKeyCheck, SshSession};
+use rust_extensions::remote_endpoint::*;
+use tokio::io::{ReadHalf, WriteHalf};
+
+/// How long opening the tunnel's channel may take.
+const OPEN_CHANNEL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The port of a `ws://` target behind the tunnel that names none.
+const WS_DEFAULT_PORT: u16 = 80;
+
+/// How a client's ssh tunnels are opened.
+#[derive(Clone)]
+pub struct SshTunnelSettings {
+    /// In place of the ssh agent's keys, for the user and server the url names.
+    pub credentials: Option<Arc<SshCredentials>>,
+    pub host_key_check: SshHostKeyCheck,
+}
+
+impl Default for SshTunnelSettings {
+    fn default() -> Self {
+        Self {
+            credentials: None,
+            host_key_check: SshHostKeyCheck::KnownHosts,
+        }
+    }
+}
+
+/// An url's ssh tunnel: the ssh server and its credentials, and the target behind it.
+pub struct SshTunnel {
+    pub credentials: Arc<SshCredentials>,
+    pub target: RemoteEndpointOwned,
+    /// `target` is the path of a unix socket on the ssh server.
+    pub is_unix_socket: bool,
+}
+
+impl SshTunnel {
+    /// The tunnel of `url`: `None` for an url with no `->`, an error for one whose parts don't
+    /// read. `credentials` replace the ssh agent's, when given.
+    pub fn try_parse(
+        url: &str,
+        credentials: Option<&Arc<SshCredentials>>,
+    ) -> Option<Result<Self, String>> {
+        let parsed = match RemoteEndpointHostString::try_parse(url) {
+            Ok(parsed) => parsed,
+            Err(err) if url.contains("->") => {
+                return Some(Err(format!("Invalid url '{url}': {err}")));
+            }
+            Err(_) => return None,
+        };
+        let RemoteEndpointHostString::ViaSsh {
+            ssh_remote_host,
+            remote_host_behind_ssh,
+        } = parsed
+        else {
+            return None;
+        };
+        Some(Self::from_parts(
+            url,
+            &ssh_remote_host,
+            &remote_host_behind_ssh,
+            credentials,
+        ))
+    }
+
+    fn from_parts(
+        url: &str,
+        ssh: &SshRemoteEndpoint<'_>,
+        target: &RemoteEndpoint<'_>,
+        credentials: Option<&Arc<SshCredentials>>,
+    ) -> Result<Self, String> {
+        if ssh.get_host().trim().is_empty() {
+            return Err(format!("Invalid url '{url}': it names no ssh host"));
+        }
+        let is_unix_socket = match target.get_scheme() {
+            Some(scheme) => scheme.is_unix_socket(),
+            None => target.as_str().starts_with(['/', '~']),
+        };
+        if !is_unix_socket {
+            if let Some(scheme) = target.get_scheme() {
+                if !scheme.is_ws() && !scheme.is_http() {
+                    return Err(format!(
+                        "Invalid url '{url}': behind an ssh tunnel only ws:// (or a unix socket) is supported"
+                    ));
+                }
+            }
+        }
+        let credentials = match credentials {
+            Some(credentials) => credentials.clone(),
+            None => {
+                let (host, port) = ssh.get_host_port();
+                Arc::new(SshCredentials::SshAgent {
+                    ssh_remote_host: host.to_string(),
+                    ssh_remote_port: port,
+                    ssh_user_name: ssh.get_user().to_string(),
+                })
+            }
+        };
+        Ok(Self {
+            credentials,
+            target: target.to_owned(),
+            is_unix_socket,
+        })
+    }
+
+    /// The path of the websocket's request: the target's, `/` for a unix socket.
+    pub fn http_path_and_query(&self) -> &str {
+        if self.is_unix_socket {
+            return "/";
+        }
+        self.target.get_http_path_and_query().unwrap_or("/")
+    }
+
+    /// The `host` header of the websocket's request.
+    pub fn host_header(&self) -> &str {
+        if self.is_unix_socket {
+            return "localhost";
+        }
+        self.target.get_host()
+    }
+
+    /// The tunnel's ssh session, its server's key checked as `host_key_check` says. It connects
+    /// when its first channel is opened.
+    pub fn session(&self, host_key_check: &SshHostKeyCheck) -> TunnelSession {
+        TunnelSession(Arc::new(SshSession::new_with_host_key_check(
+            self.credentials.clone(),
+            host_key_check.clone(),
+        )))
+    }
+
+    /// The connector that opens the tunnel's channel to its target, in `session`.
+    pub fn connector(&self, session: &TunnelSession, debug: bool) -> SshClientConnector {
+        SshClientConnector {
+            ssh_session: session.0.clone(),
+            target: self.target.clone(),
+            is_unix_socket: self.is_unix_socket,
+            debug,
+        }
+    }
+
+    /// `ssh:user@host:port->target`, for a log line.
+    pub fn describe(&self) -> String {
+        let (host, port) = self.credentials.get_host_port();
+        format!(
+            "ssh:{}@{}:{}->{}",
+            self.credentials.get_user_name(),
+            host,
+            port,
+            self.target.as_str()
+        )
+    }
+}
+
+/// The ssh session of a websocket's tunnel: it is closed when this is dropped, as the
+/// connection it carries is over.
+pub struct TunnelSession(pub Arc<SshSession>);
+
+impl Drop for TunnelSession {
+    fn drop(&mut self) {
+        let session = self.0.clone();
+        // Outside a runtime (it is shutting down) the session goes as its last handle does.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                session
+                    .disconnect("The websocket inside it is over")
+                    .await;
+            });
+        }
+    }
+}
+
+/// The websocket's connection inside an ssh session: a channel to the tunnel's target.
+pub struct SshClientConnector {
+    pub ssh_session: Arc<SshSession>,
+    pub target: RemoteEndpointOwned,
+    pub is_unix_socket: bool,
+    pub debug: bool,
+}
+
+#[async_trait::async_trait]
+impl MyHttpClientConnector<SshAsyncChannel> for SshClientConnector {
+    async fn connect(&self) -> Result<SshAsyncChannel, MyHttpClientError> {
+        let channel = if self.is_unix_socket {
+            self.ssh_session
+                .open_remote_unix_stream(self.target.get_host(), OPEN_CHANNEL_TIMEOUT)
+                .await
+        } else {
+            self.ssh_session
+                .open_remote_tcp_stream(
+                    self.target.get_host(),
+                    self.target.get_port().unwrap_or(WS_DEFAULT_PORT),
+                    OPEN_CHANNEL_TIMEOUT,
+                )
+                .await
+        };
+        channel.map_err(|err| {
+            MyHttpClientError::CanNotConnectToRemoteHost(format!(
+                "Can not open an ssh channel to {}. Err: {:?}",
+                self.target.as_str(),
+                err
+            ))
+        })
+    }
+
+    fn get_remote_endpoint(&self) -> RemoteEndpoint<'_> {
+        self.target.to_ref()
+    }
+
+    fn is_debug(&self) -> bool {
+        self.debug
+    }
+
+    fn reunite(read: ReadHalf<SshAsyncChannel>, write: WriteHalf<SshAsyncChannel>) -> SshAsyncChannel {
+        read.unsplit(write)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tunnel(url: &str) -> SshTunnel {
+        SshTunnel::try_parse(url, None)
+            .expect("an ssh url")
+            .expect("one that reads")
+    }
+
+    #[test]
+    fn an_url_with_no_tunnel_is_not_one() {
+        assert!(SshTunnel::try_parse("ws://localhost:8080/ws", None).is_none());
+        assert!(SshTunnel::try_parse("wss://example.com/stream", None).is_none());
+    }
+
+    #[test]
+    fn a_host_and_port_behind_the_ssh_server() {
+        let t = tunnel("ssh://me@server:2222->ws://127.0.0.1:7000/ws?a=1");
+        assert!(!t.is_unix_socket);
+        assert_eq!(t.target.get_host(), "127.0.0.1");
+        assert_eq!(t.target.get_port(), Some(7000));
+        assert_eq!(t.http_path_and_query(), "/ws?a=1");
+        assert_eq!(t.host_header(), "127.0.0.1");
+        assert_eq!(t.credentials.get_user_name(), "me");
+        assert_eq!(t.credentials.get_host_port(), ("server", 2222));
+        assert!(matches!(*t.credentials, SshCredentials::SshAgent { .. }));
+        assert_eq!(t.describe(), "ssh:me@server:2222->ws://127.0.0.1:7000/ws?a=1");
+    }
+
+    #[test]
+    fn a_unix_socket_on_the_ssh_server() {
+        for url in [
+            "ssh://me@server->/var/run/app.sock",
+            "ssh://me@server:22->unix:/var/run/app.sock",
+            "ssh://me@server:22->unix:///var/run/app.sock",
+        ] {
+            let t = tunnel(url);
+            assert!(t.is_unix_socket, "{url}");
+            assert_eq!(t.target.get_host(), "/var/run/app.sock", "{url}");
+            assert_eq!(t.http_path_and_query(), "/");
+            assert_eq!(t.host_header(), "localhost");
+        }
+        let home = tunnel("ssh://me@server->~/.app/app.sock");
+        assert!(home.is_unix_socket);
+        assert_eq!(home.target.get_host(), "~/.app/app.sock");
+        assert_eq!(home.credentials.get_host_port(), ("server", 22));
+    }
+
+    #[test]
+    fn credentials_given_replace_the_agents() {
+        let given = Arc::new(SshCredentials::UserNameAndPassword {
+            ssh_remote_host: "server".into(),
+            ssh_remote_port: 22,
+            ssh_user_name: "me".into(),
+            password: "secret".into(),
+        });
+        let t = SshTunnel::try_parse("ssh://me@server->/run/app.sock", Some(&given))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&t.credentials, &given));
+    }
+
+    #[test]
+    fn the_server_key_is_checked_against_known_hosts_unless_told_otherwise() {
+        assert!(matches!(
+            SshTunnelSettings::default().host_key_check,
+            SshHostKeyCheck::KnownHosts
+        ));
+        assert!(SshTunnelSettings::default().credentials.is_none());
+    }
+
+    #[test]
+    fn a_tunnel_that_does_not_read_says_why() {
+        let Some(Err(why)) = SshTunnel::try_parse("ssh://me@server:22x->ws://127.0.0.1:7000", None)
+        else {
+            panic!("refused");
+        };
+        assert!(why.contains("Invalid url"), "{why}");
+        let Some(Err(why)) = SshTunnel::try_parse("ssh://me@->ws://127.0.0.1:7000", None) else {
+            panic!("refused");
+        };
+        assert!(why.contains("no ssh host"), "{why}");
+        let Some(Err(why)) = SshTunnel::try_parse("ssh://me@server->wss://example.com/ws", None)
+        else {
+            panic!("refused");
+        };
+        assert!(why.contains("only ws://"), "{why}");
+    }
+}

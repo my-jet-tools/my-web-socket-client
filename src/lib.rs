@@ -16,3 +16,8 @@ pub extern crate url_utils;
 mod connect;
 mod http_client_connector;
 mod https_client_connector;
+
+#[cfg(feature = "with-ssh")]
+pub mod ssh;
+#[cfg(feature = "with-ssh")]
+pub extern crate my_ssh;
