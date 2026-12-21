@@ -6,7 +6,7 @@ WebSocket client for non-WASM Rust applications: automatic reconnection, heartbe
 
 ```toml
 [dependencies]
-my-web-socket-client = { tag = "max-tag", git = "https://github.com/MyJetTools/my-web-socket-client.git" }
+my-web-socket-client = { tag = "max-tag", git = "https://github.com/my-jet-tools/my-web-socket-client.git" }
 ```
 
 ## Usage
@@ -62,7 +62,7 @@ If a `with_*` method is not called the previous defaults apply, so this is backw
 ## Through an ssh tunnel (`with-ssh`)
 
 ```toml
-my-web-socket-client = { tag = "max-tag", git = "https://github.com/MyJetTools/my-web-socket-client.git", features = ["with-ssh"] }
+my-web-socket-client = { tag = "max-tag", git = "https://github.com/my-jet-tools/my-web-socket-client.git", features = ["with-ssh"] }
 ```
 
 The url names the ssh server, then `->`, then what the server connects to. No local port is

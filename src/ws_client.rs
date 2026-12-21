@@ -292,22 +292,35 @@ async fn connection_loop<TWsCallback: WsCallback + Send + Sync + 'static>(
                         header.1.as_str()
                     );
                 }
-                request_builder.append_header(header.0.as_str(), header.1.as_str());
+                request_builder =
+                    request_builder.append_header(header.0.as_str(), header.1.as_str());
             }
         }
 
-        request_builder.append_header("host", route.host());
-
-        request_builder.append_header("upgrade", "websocket");
-        request_builder.append_header("connection", "Upgrade");
-        request_builder.append_header("sec-websocket-key", web_socket_key.as_str());
-        request_builder.append_header("sec-websocket-version", "13");
+        let request_builder = request_builder
+            .append_header("host", route.host())
+            .append_header("upgrade", "websocket")
+            .append_header("connection", "Upgrade")
+            .append_header("sec-websocket-key", web_socket_key.as_str())
+            .append_header("sec-websocket-version", "13");
         //request_builder.append_header(
         //    "sec-websocket-extensions",
         //    "permessage-deflate; client_max_window_bits",
         //);
 
-        let http_request = request_builder.build();
+        // A path or a header (the callback's, as a rule) that can't be put on the wire.
+        let http_request = match request_builder.build() {
+            Ok(http_request) => http_request,
+            Err(err) => {
+                inner.logger.write_fatal_error(
+                    PROCESS_NAME.to_string(),
+                    format!("Can not build the websocket's upgrade request: {}", err),
+                    Some(log_ctx),
+                );
+                tokio::time::sleep(inner.reconnect_timeout).await;
+                continue;
+            }
+        };
 
         if debug {
             println!("-------");
