@@ -150,6 +150,16 @@ impl WebSocketClient {
         self
     }
 
+    /// How long connecting through an ssh tunnel may take, the ssh session, its channel and the
+    /// websocket's upgrade together (default: 30s). Shorter, a client whose urls take turns
+    /// (one for the local network, one from the internet) moves on sooner from the one that
+    /// doesn't answer. Must be called before `start()`.
+    #[cfg(feature = "with-ssh")]
+    pub fn with_ssh_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.inner_mut().ssh.connect_timeout = timeout;
+        self
+    }
+
     pub fn start<TWsCallback: WsCallback + Send + Sync + 'static>(
         &self,
         ping_message: Option<Message>,
@@ -577,15 +587,23 @@ async fn connect(
         Route::Ssh(tunnel) => {
             // Closed as it is dropped: when connecting fails, or once the connection is over.
             let session = tunnel.session(&inner.ssh.host_key_check);
-            let (ws_connection, read, disconnection) = connect_to_remote_endpoint(
+            let timeout = inner.ssh.connect_timeout;
+            let connecting = connect_to_remote_endpoint(
                 inner,
                 http_request,
-                tunnel.connector(&session, debug),
+                tunnel.connector(&session, timeout, debug),
                 |stream| {
                     MaybeTlsWebSocketStream::new_ssh(connection_id, stream, inner.send_timeout)
                 },
-            )
-            .await?;
+            );
+            let Ok(connected) = tokio::time::timeout(timeout, connecting).await else {
+                return Err(format!(
+                    "Connecting through {} took longer than {:?}",
+                    tunnel.describe(),
+                    timeout
+                ));
+            };
+            let (ws_connection, read, disconnection) = connected?;
             Ok((
                 ws_connection,
                 MaybeTlsReadStream::Ssh(read),

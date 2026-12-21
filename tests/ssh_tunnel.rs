@@ -133,10 +133,8 @@ async fn serve_echo<S: AsyncRead + AsyncWrite + Unpin>(
         .expect("answering the upgrade failed");
     let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
     while let Some(Ok(message)) = ws.next().await {
-        if message.is_binary() || message.is_text() {
-            if ws.send(message).await.is_err() {
-                return;
-            }
+        if (message.is_binary() || message.is_text()) && ws.send(message).await.is_err() {
+            return;
         }
     }
 }
@@ -399,4 +397,63 @@ async fn a_server_whose_key_known_hosts_does_not_have_is_not_connected_to() {
         "it connected"
     );
     r.client.stop();
+}
+
+/// A server that takes the connection and never says a word (an ssh server speaks first) is
+/// given up on in the connect timeout, and connected to again: no sshd needed.
+#[tokio::test]
+async fn a_server_that_does_not_answer_is_given_up_on_in_the_connect_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binding a port failed");
+    let port = listener.local_addr().expect("a bound address").port();
+    let (accepted_tx, mut accepted) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (stream, _) = listener.accept().await.expect("accepting failed");
+            held.push(stream);
+            let _ = accepted_tx.send(());
+        }
+    });
+    let credentials = Arc::new(SshCredentials::UserNameAndPassword {
+        ssh_remote_host: "127.0.0.1".to_string(),
+        ssh_remote_port: port,
+        ssh_user_name: "me".to_string(),
+        password: "unused".to_string(),
+    });
+    let (connected_tx, _connected) = mpsc::unbounded_channel();
+    let (data_tx, _data) = mpsc::unbounded_channel();
+    let (errors_tx, mut errors) = mpsc::unbounded_channel();
+    let client = WebSocketClient::new(
+        Arc::new(StrOrString::create_as_str("ssh-tunnel-silent")),
+        Arc::new(Url(format!("ssh://me@127.0.0.1:{port}->/nowhere.sock"))),
+        Arc::new(Errors(errors_tx)),
+    )
+    .with_reconnect_timeout(Duration::from_millis(100))
+    .with_ssh_credentials(credentials)
+    .with_ssh_host_key_check(SshHostKeyCheck::AcceptAny)
+    .with_ssh_connect_timeout(Duration::from_millis(500));
+    let started = Instant::now();
+    client.start(
+        None,
+        Arc::new(Echoed {
+            connected: connected_tx,
+            data: data_tx,
+        }),
+    );
+
+    let error = tokio::time::timeout(Duration::from_secs(5), errors.recv())
+        .await
+        .expect("no error came")
+        .expect("an error");
+    assert!(error.contains("took longer than 500ms"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+            .await
+            .expect("it didn't connect again")
+            .expect("the listener runs");
+    }
+    client.stop();
 }

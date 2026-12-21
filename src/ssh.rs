@@ -26,8 +26,8 @@ use my_ssh::{SshAsyncChannel, SshCredentials, SshHostKeyCheck, SshSession};
 use rust_extensions::remote_endpoint::*;
 use tokio::io::{ReadHalf, WriteHalf};
 
-/// How long opening the tunnel's channel may take.
-const OPEN_CHANNEL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long connecting through a tunnel may take, unless the client says otherwise.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The port of a `ws://` target behind the tunnel that names none.
 const WS_DEFAULT_PORT: u16 = 80;
@@ -38,6 +38,12 @@ pub struct SshTunnelSettings {
     /// In place of the ssh agent's keys, for the user and server the url names.
     pub credentials: Option<Arc<SshCredentials>>,
     pub host_key_check: SshHostKeyCheck,
+    /// How long connecting through the tunnel may take, all of it: the ssh session (the tcp
+    /// connection, the handshake, signing in), its channel and the websocket's upgrade. A server
+    /// that doesn't answer in it is given up on and the next attempt made, so an address of a
+    /// network one isn't on doesn't hold the client up for as long as the system's tcp connect
+    /// would wait.
+    pub connect_timeout: Duration,
 }
 
 impl Default for SshTunnelSettings {
@@ -45,6 +51,7 @@ impl Default for SshTunnelSettings {
         Self {
             credentials: None,
             host_key_check: SshHostKeyCheck::KnownHosts,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 }
@@ -151,12 +158,19 @@ impl SshTunnel {
         )))
     }
 
-    /// The connector that opens the tunnel's channel to its target, in `session`.
-    pub fn connector(&self, session: &TunnelSession, debug: bool) -> SshClientConnector {
+    /// The connector that opens the tunnel's channel to its target, in `session`, in
+    /// `open_timeout` at most.
+    pub fn connector(
+        &self,
+        session: &TunnelSession,
+        open_timeout: Duration,
+        debug: bool,
+    ) -> SshClientConnector {
         SshClientConnector {
             ssh_session: session.0.clone(),
             target: self.target.clone(),
             is_unix_socket: self.is_unix_socket,
+            open_timeout,
             debug,
         }
     }
@@ -197,6 +211,8 @@ pub struct SshClientConnector {
     pub ssh_session: Arc<SshSession>,
     pub target: RemoteEndpointOwned,
     pub is_unix_socket: bool,
+    /// How long opening the channel may take.
+    pub open_timeout: Duration,
     pub debug: bool,
 }
 
@@ -205,14 +221,14 @@ impl MyHttpClientConnector<SshAsyncChannel> for SshClientConnector {
     async fn connect(&self) -> Result<SshAsyncChannel, MyHttpClientError> {
         let channel = if self.is_unix_socket {
             self.ssh_session
-                .open_remote_unix_stream(self.target.get_host(), OPEN_CHANNEL_TIMEOUT)
+                .open_remote_unix_stream(self.target.get_host(), self.open_timeout)
                 .await
         } else {
             self.ssh_session
                 .open_remote_tcp_stream(
                     self.target.get_host(),
                     self.target.get_port().unwrap_or(WS_DEFAULT_PORT),
-                    OPEN_CHANNEL_TIMEOUT,
+                    self.open_timeout,
                 )
                 .await
         };
@@ -308,6 +324,10 @@ mod tests {
             SshHostKeyCheck::KnownHosts
         ));
         assert!(SshTunnelSettings::default().credentials.is_none());
+        assert_eq!(
+            SshTunnelSettings::default().connect_timeout,
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
